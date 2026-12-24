@@ -49,6 +49,10 @@ constexpr int      DECIM_FACTOR            = CAPTURE_RATE / IF_RATE;
 constexpr uint32_t MIN_TUNABLE_FREQ_HZ     = 100000;
 constexpr uint32_t MAX_TUNABLE_FREQ_HZ     = 1750000000;
 
+// RDS valid frequency range (FM broadcast band)
+constexpr uint32_t RDS_MIN_FREQ_HZ         = 87500000;
+constexpr uint32_t RDS_MAX_FREQ_HZ         = 108000000;
+
 // Threshold frequency in Hz below which RTL-SDR Direct Sampling (Q-branch) is enabled
 constexpr uint32_t DIRECT_SAMPLING_MAX_HZ  = 24000000;
 constexpr int      DIRECT_SAMPLING_MODE    = 2;
@@ -1106,7 +1110,8 @@ int main(int argc, char** argv) {
 
     redsea.on_rds_hex = [&](const std::string& bA, const std::string& bB, const std::string& bC, const std::string& bD) {
         uint32_t cf = current_freq.load();
-        if (cf < 65000000 || cf > 108500000) return;
+        if (cf < RDS_MIN_FREQ_HZ ||
+            cf > RDS_MAX_FREQ_HZ) return;
 
         std::lock_guard<std::mutex> lock(rds_state_mtx);
 
@@ -1282,7 +1287,7 @@ int main(int argc, char** argv) {
     int   stat_timer   = 0;
 
     // Signal level smoothing
-    constexpr float LEVEL_SMOOTH_TAU_MS = 100.0f;
+    constexpr float LEVEL_SMOOTH_TAU_MS = 1500.0f;
 
     float smooth_level_dbf = 0.0f;
     bool smooth_level_initialized = false;
@@ -1510,7 +1515,10 @@ int main(int argc, char** argv) {
         uint32_t cf = current_freq.load();
         int m_ov = mod_override.load();
         bool use_am = (m_ov == 1) || (m_ov == -1 && is_auto_am_band(cf));
-        bool in_fm_rds_band = (!use_am && cf >= 65000000 && cf <= 108500000);
+        bool in_fm_rds_band =
+            (!use_am &&
+             cf >= RDS_MIN_FREQ_HZ &&
+             cf <= RDS_MAX_FREQ_HZ);
 
         int mute_rem = soft_mute_samples.load();
         const int mute_start = mute_rem;
