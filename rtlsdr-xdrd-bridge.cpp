@@ -107,16 +107,16 @@ constexpr double   PLL_BW_TRACK_HZ         = 12.0;
 constexpr double   PLL_PULL_RANGE_HZ       = 25.0;
 
 // Pilot amplitude thresholds (1.0 == 75 kHz deviation; broadcast pilot is ~0.07..0.10)
-constexpr double   PILOT_LOCK_ON_AMP       = 0.040;
-constexpr double   PILOT_LOCK_OFF_AMP      = 0.028;
+constexpr double   PILOT_LOCK_ON_AMP       = 0.030;
+constexpr double   PILOT_LOCK_OFF_AMP      = 0.020;
 
 // Stereo blend control by estimated L-R signal-to-noise ratio (dB):
 //   below STEREO_SNR_MIN_DB  -> pure mono
 //   above STEREO_SNR_FULL_DB -> full stereo
 // If weak stations still hiss  -> raise both numbers (e.g. 22 / 34).
 // If stereo drops too early    -> lower them   (e.g. 14 / 26).
-constexpr double   STEREO_SNR_MIN_DB       = 6.0;
-constexpr double   STEREO_SNR_FULL_DB      = 17.0;
+constexpr double   STEREO_SNR_MIN_DB       = 3.0;
+constexpr double   STEREO_SNR_FULL_DB      = 12.0;
 
 // Blend smoothing: fast fall (to mono), slow rise (to stereo) - prevents "pumping"
 constexpr float    STEREO_ATTACK_MS        = 20.0f;
@@ -599,7 +599,12 @@ public:
     }
 
     void flush_on_tune() {
-        ignore_until_ms = now_ms() + RDS_FLUSH_WINDOW_MS;
+        // Do not let samples buffered for the previous station leak into the
+        // new station's RDS stream. write_mpx() owns tx_buf, so request the
+        // clear atomically and let the DSP thread perform it.
+        tx_reset.store(true, std::memory_order_release);
+        ignore_until_ms.store(now_ms() + RDS_FLUSH_WINDOW_MS,
+                              std::memory_order_release);
     }
 
     void write_mpx(const int16_t* data, size_t samples) {
@@ -611,16 +616,15 @@ public:
             pipe_mid_sample = false;
         }
 
-        static const std::vector<int16_t> zero_mpx(4096, 0);
-        const int16_t* src = data;
-        size_t n = samples;
-        if (now_ms() < ignore_until_ms.load()) {
-            src = zero_mpx.data();
-            n = std::min(samples, zero_mpx.size());
+        const bool flushing = now_ms() < ignore_until_ms.load();
+        if (flushing) {
+            // Preserve the exact input duration while muting stale RDS data.
+            // A fixed 4096-sample zero array silently truncated larger blocks.
+            tx_buf.insert(tx_buf.end(), samples * sizeof(int16_t), uint8_t{0});
+        } else {
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(data);
+            tx_buf.insert(tx_buf.end(), b, b + samples * sizeof(int16_t));
         }
-
-        const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
-        tx_buf.insert(tx_buf.end(), b, b + n * sizeof(int16_t));
 
         // Push as much as the pipe accepts. A partial write may end in the middle of an int16
         // sample; the remainder stays in tx_buf and is sent first next time, so the byte stream
@@ -1014,6 +1018,10 @@ int main(int argc, char** argv) {
                 uint32_t nf = target_freq.load();
                 apply_sdr_frequency(global_sdr, nf, current_ds_mode, gain_db, agc_mode_idx.load());
                 current_freq = nf;
+                {
+                    std::lock_guard<std::mutex> qlock(iq_mtx);
+                    iq_queue.clear();
+                }
                 soft_mute_samples = IF_RATE / 80;
                 dsp_reset_on_tune = true;
             }
@@ -1272,6 +1280,14 @@ int main(int argc, char** argv) {
     float signal_power = 0.0f;
     float noise_power  = 0.001f;
     int   stat_timer   = 0;
+
+    // Signal level smoothing
+    constexpr float LEVEL_SMOOTH_TAU_MS = 100.0f;
+
+    float smooth_level_dbf = 0.0f;
+    bool smooth_level_initialized = false;
+    int64_t last_level_update_ms = 0;
+
     int64_t last_diag_ms = now_ms();
     int64_t last_stereo_dbg_ms = now_ms();
 
@@ -1419,9 +1435,40 @@ int main(int argc, char** argv) {
         }
 
         if (dsp_reset_on_tune.exchange(false)) {
+            // A frequency change invalidates all state carried over from the
+            // previous RF channel. Resetting only the stereo PLL leaves the
+            // RDS discriminator, IF FIR and resampler with old-channel history.
             pilot.reset();
             stereo_blend = 0.0f;
             lr_hc1 = lr_hc2 = 0.0f;
+
+            firdecim_crcf_reset(decim);
+            firdecim_rrrf_reset(dec_sum);
+            firdecim_rrrf_reset(dec_dif);
+            firfilt_rrrf_reset(aud_sum);
+            firfilt_rrrf_reset(aud_dif);
+            firfilt_crcf_reset(rds_if_filter);
+            freqdem_reset(rds_fmdem);
+            msresamp_rrrf_reset(resamp_mpx);
+            dc_rds_mpx = 0.0f;
+
+            // Also reset the normal FM demodulator/filter so the first samples
+            // after retuning cannot contain a phase jump from the old carrier.
+            firfilt_crcf_reset(if_filter);
+            freqdem_reset(fmdem);
+            dc_mpx = 0.0f;
+
+            // Discard IQ captured before/while the tuner was changing. It is
+            // especially important after a scan, where the DSP loop is paused.
+            {
+                std::lock_guard<std::mutex> qlock(iq_mtx);
+                iq_queue.clear();
+            }
+
+            // Reset signal level smoothing so the new station does not inherit
+            // the previous level reading.
+            smooth_level_initialized = false;
+            last_level_update_ms = 0;
         }
 
         if (bw_changed.exchange(false)) {
@@ -1647,11 +1694,30 @@ int main(int argc, char** argv) {
             float level_dbf = 0.65f * pwr_db + 0.35f * (snr_db + SIGNAL_OFFSET_DBF);
             level_dbf = std::clamp(sanitize_float(level_dbf), 0.0f, MAX_SIGNAL_DBF);
 
+            // Smooth signal level using exponential moving average
+            const int64_t level_now_ms = now_ms();
+
+            if (!smooth_level_initialized) {
+                smooth_level_dbf = level_dbf;
+                smooth_level_initialized = true;
+            } else {
+                const float dt_ms = float(std::max<int64_t>(
+                    1, level_now_ms - last_level_update_ms));
+
+                const float alpha =
+                    1.0f - std::exp(-dt_ms / LEVEL_SMOOTH_TAU_MS);
+
+                smooth_level_dbf += alpha * (level_dbf - smooth_level_dbf);
+            }
+
+            last_level_update_ms = level_now_ms;
+
             // Stereo indicator for the client: pilot locked and the decoder is really mixing in L-R
             bool st = (!use_am) && (!force_mono) && pilot.locked && (stereo_blend > 0.30f);
 
             std::ostringstream ss;
-            ss << "S" << (st ? "s" : "m") << std::fixed << std::setprecision(1) << level_dbf << "\n";
+            ss << "S" << (st ? "s" : "m")
+               << std::fixed << std::setprecision(1) << smooth_level_dbf << "\n";
             tcp.broadcast(ss.str());
         }
     }
